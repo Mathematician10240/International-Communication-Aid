@@ -17,11 +17,11 @@ Piper voices (download once per language, into ~/piper-voices):
     python3 -m piper.download_voices es_ES-davefx-medium
 
 Run:
-    python translator.py clip.wav --target-lang ES
-    python translator.py clip1.mp3 clip2.m4a --target-lang DE --source-lang fr
-    python translator.py --mic --target-lang FR --input-device 1     # Ctrl+C to stop
-    python translator.py --mic --target-lang ES --speak piper        # read translations aloud
-    python translator.py --list-devices
+    python translate_text.py clip.wav --target-lang ES
+    python translate_text.py clip1.mp3 clip2.m4a --target-lang DE --source-lang fr
+    python translate_text.py --mic --target-lang FR --input-device 1     # Ctrl+C to stop
+    python translate_text.py --mic --target-lang ES --speak piper        # read translations aloud
+    python translate_text.py --list-devices
 
 Add --no-translate to only transcribe (no DeepL key needed).
 """
@@ -29,6 +29,7 @@ import argparse
 import collections
 import os
 import queue
+import requests
 import shutil
 import subprocess
 import sys
@@ -43,11 +44,13 @@ HANGOVER_FRAMES = 25             # silence that ends a phrase (~0.8 s)
 MIN_SPEECH_FRAMES = 10           # ignore blips shorter than ~0.3 s
 MAX_UTTERANCE_FRAMES = 470       # hard cap (~15 s)
 
+os.environ["TRANSLATION_TOKEN"] = "translate_the_token"
+
 # DeepL wants a regional variant for these targets.
 TARGET_FIXES = {"EN": "EN-US", "PT": "PT-BR"}
 
 # Text-to-speech: folder holding downloaded Piper voices (.onnx + .onnx.json)
-VOICE_DIR = os.path.expanduser("~\\piper-voices")
+VOICE_DIR = os.path.expanduser("~/piper-voices")
 
 # DeepL target code -> Piper voice name (check names against the Piper voice list)
 PIPER_VOICES = {
@@ -156,7 +159,8 @@ def run_files(args, model, translator):
         print()
 
 
-def run_mic(args, model, translator):
+
+def run_mic(args):
     import numpy as np
     import sounddevice as sd
 
@@ -168,156 +172,283 @@ def run_mic(args, model, translator):
         device = int(device)
 
     frames = queue.Queue()
-    busy = {"on": False}             # drop audio while transcribing/translating/speaking a phrase
+    busy = {"on": False}  # ignore mic input while Pi #2 processes a phrase
 
-    cfg = {"rate": RATE}             # the rate the mic is actually opened at
+    cfg = {"rate": RATE}
 
     def on_audio(indata, _n, _t, _status):
         if busy["on"]:
             return
-        if indata.shape[1] > 1:      # stereo: wireless receivers often use only one channel
+
+        if indata.shape[1] > 1:
             chans = indata.astype(np.float32)
-            x = chans[:, int(np.argmax(np.sqrt((chans ** 2).mean(axis=0))))]
+            x = chans[:, int(np.argmax(
+                np.sqrt((chans ** 2).mean(axis=0))
+            ))]
         else:
             x = indata[:, 0].astype(np.float32)
-        if cfg["rate"] != RATE:      # convert to 16 kHz: average out high frequencies, then resample
+
+        if cfg["rate"] != RATE:
             k = max(1, int(cfg["rate"] // RATE))
             if k > 1:
-                x = np.convolve(x, np.ones(k, dtype=np.float32) / k, mode="same")
-            x = np.interp(np.linspace(0, len(x) - 1, CHUNK), np.arange(len(x)), x)
+                x = np.convolve(
+                    x, np.ones(k, dtype=np.float32) / k, mode="same"
+                )
+            x = np.interp(
+                np.linspace(0, len(x) - 1, CHUNK),
+                np.arange(len(x)),
+                x
+            )
+
         x = x * args.gain
         frames.put(np.clip(x, -32768, 32767).astype(np.int16))
 
-    # Many mics refuse 16 kHz or mono, so try the settings they do support.
+    # Try common microphone sample rates and supported channel counts.
     info = sd.query_devices(device, "input")
     native = int(info["default_samplerate"])
-    channel_options = [1, 2] if int(info["max_input_channels"]) >= 2 else [1]
+    channel_options = (
+        [1, 2] if int(info["max_input_channels"]) >= 2 else [1]
+    )
+
     stream, last_error = None, None
+
     for rate in dict.fromkeys([RATE, native, 48000, 44100]):
         for channels in channel_options:
             cfg["rate"] = rate
             try:
-                stream = sd.InputStream(samplerate=rate, channels=channels, dtype="int16",
-                                        blocksize=round(CHUNK * rate / RATE),
-                                        device=device, callback=on_audio)
+                stream = sd.InputStream(
+                    samplerate=rate,
+                    channels=channels,
+                    dtype="int16",
+                    blocksize=round(CHUNK * rate / RATE),
+                    device=device,
+                    callback=on_audio
+                )
             except sd.PortAudioError as e:
                 last_error = e
                 continue
-            print(f"Microphone opened at {rate} Hz, {channels} channel(s)")
+
+            print(
+                f"Microphone opened at {rate} Hz, "
+                f"{channels} channel(s)"
+            )
             break
+
         if stream is not None:
             break
+
     if stream is None:
         print(sd.query_devices())
-        sys.exit(f"Could not open the microphone ({last_error}).\n"
-                 "Pick an input device from the list above with --input-device N.")
+        sys.exit(
+            f"Could not open the microphone ({last_error}).\n"
+            "Choose an input device using --input-device N."
+        )
 
     with stream:
         print("Calibrating background noise (stay quiet for a second)...")
         noise = float(np.median([rms(frames.get()) for _ in range(32)]))
-        threshold = args.threshold if args.threshold is not None else max(noise * 3.0, 150.0)
+
+        threshold = (
+            args.threshold
+            if args.threshold is not None
+            else max(noise * 3.0, 150.0)
+        )
+
         print(f"  noise RMS {noise:.0f}, speech threshold {threshold:.0f}")
         print("Ready. Speak! (Ctrl+C to stop)\n")
 
         pre = collections.deque(maxlen=PREROLL_FRAMES)
-        speech, in_speech, silence, n_frames, n_clips = [], False, 0, 0, 0
+        speech = []
+        in_speech = False
+        silence = 0
+        n_frames = 0
+        n_clips = 0
+
         while True:
             try:
-                frame = frames.get(timeout=0.5)    # wake regularly so Ctrl+C is always handled
+                frame = frames.get(timeout=0.5)
             except queue.Empty:
                 continue
+
             level = rms(frame)
             loud = level > threshold
+
             if args.show_levels:
                 n_frames += 1
-                if n_frames % 8 == 0:                  # about 4 updates per second
-                    print(f"\r  mic level {level:6.0f}   (speech starts above {threshold:.0f})   ",
-                          end="", flush=True)
+                if n_frames % 8 == 0:
+                    print(
+                        f"\r  mic level {level:6.0f} "
+                        f"(speech starts above {threshold:.0f})   ",
+                        end="",
+                        flush=True
+                    )
+
             if not in_speech:
                 pre.append(frame)
                 if loud:
-                    in_speech, silence, speech = True, 0, list(pre)
-                    print("\n  (speech detected...)" if args.show_levels else "  (speech detected...)")
+                    in_speech = True
+                    silence = 0
+                    speech = list(pre)
+                    print("\n  (speech detected...)")
                 continue
+
             speech.append(frame)
             silence = 0 if loud else silence + 1
-            if silence < HANGOVER_FRAMES and len(speech) < MAX_UTTERANCE_FRAMES:
+
+            if (
+                silence < HANGOVER_FRAMES
+                and len(speech) < MAX_UTTERANCE_FRAMES
+            ):
                 continue
 
             voiced = len(speech) - silence
             audio = np.concatenate(speech)
-            in_speech, speech = False, []
+
+            in_speech = False
+            speech = []
             pre.clear()
+
             if voiced < MIN_SPEECH_FRAMES:
                 continue
 
             busy["on"] = True
+
             try:
                 if float(np.mean(np.abs(audio) >= 32760)) > 0.01:
-                    print("  warning: the audio is clipping (too loud and distorted). Lower --gain.")
+                    print(
+                        "  warning: audio is clipping; "
+                        "lower --gain."
+                    )
+
                 if args.save_clips:
                     os.makedirs(args.save_clips, exist_ok=True)
                     n_clips += 1
-                    clip_path = os.path.join(args.save_clips, f"clip_{n_clips:03d}.wav")
+                    clip_path = os.path.join(
+                        args.save_clips,
+                        f"clip_{n_clips:03d}.wav"
+                    )
+
                     with wave.open(clip_path, "wb") as w:
                         w.setnchannels(1)
                         w.setsampwidth(2)
                         w.setframerate(RATE)
                         w.writeframes(audio.tobytes())
-                    print(f"  saved {clip_path} ({len(audio) / RATE:.1f}s, peak {int(np.abs(audio).max())})")
-                x = audio.astype(np.float32)
-                x -= x.mean()                      # remove mic DC offset
-                peak = float(np.abs(x).max())
-                if peak < 1.0:
-                    print("  (the audio was silent)\n")
-                    continue
-                x = x / peak * 0.7                 # normalize quiet mic audio
+
+                    print(f"  saved {clip_path}")
+
+                # Do not run Whisper or DeepL on Pi #1.
+                # Send the captured audio to Pi #2 instead.
                 t0 = time.time()
-                segments, _info = model.transcribe(x, language=args.source_lang, beam_size=1, vad_filter=True)
-                text = " ".join(s.text.strip() for s in segments).strip()
-                if not text:
-                    print("  (no speech recognized in that clip)\n")
+                result = remote_translate(audio, args)
+
+                heard = result.get("text", "").strip()
+                translated = result.get("translation", "").strip()
+                detected_language = result.get("language")
+
+                if not heard:
+                    print("  (no speech recognized by Pi #2)\n")
                     continue
-                print(f"heard:      {text}")
-                translated = None
-                if translator:
-                    translated = translate(translator, [text], args.target_lang)[0]
+
+                print(f"heard:      {heard}")
+
+                if detected_language:
+                    print(f"language:   {detected_language}")
+
+                if translated:
                     print(f"translated: {translated}")
-                print(f"  ({time.time() - t0:.1f}s)\n")
-                # The mic stays muted (busy is still True) while the translation is spoken,
-                # so the program does not hear and re-translate its own voice.
-                speak(translated, args.target_lang, args.speak)
-            except Exception as e:                 # keep listening if one phrase fails
-                print(f"error: {e}\n")
+
+                print(f"  (Pi #2 response: {time.time() - t0:.1f}s)\n")
+
+                # TTS remains on Pi #1. The microphone stays muted
+                # until speech playback has finished.
+                if translated:
+                    speak(translated, args.target_lang, args.speak)
+
+            except Exception as e:
+                print(f"Pi #2 translation error: {e}\n")
+
             finally:
                 while not frames.empty():
-                    frames.get_nowait()
+                    try:
+                        frames.get_nowait()
+                    except queue.Empty:
+                        break
+
                 busy["on"] = False
+
+
+TRANSLATION_SERVER = "http://192.168.1.102:8000/translate"
+
+def remote_translate(audio, args):
+    """
+    Send raw 16 kHz mono int16 audio to Pi #2.
+    Pi #2 performs Whisper transcription and DeepL translation.
+    """
+    import requests
+
+    server_url = os.environ.get(
+        "TRANSLATION_SERVER_URL",
+        "http://172.20.40.174:8000"
+    ).rstrip("/")
+
+    token = os.environ.get("TRANSLATION_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "Set the TRANSLATION_TOKEN environment variable."
+        )
+
+    params = {"target_lang": args.target_lang}
+
+    if args.source_lang:
+        params["source_lang"] = args.source_lang
+
+    response = requests.post(
+        f"{server_url}/translate",
+        params=params,
+        data=audio.astype("int16", copy=False).tobytes(),
+        headers={
+            "X-API-Token": token,
+            "Content-Type": "application/octet-stream"
+        },
+        timeout=60
+    )
+
+    response.raise_for_status()
+    return response.json()
+
 
 
 def main():
     args = parse_args()
+
     if args.list_devices:
         import sounddevice as sd
         print(sd.query_devices())
         return
 
-    translator = make_translator(args)
+    if not args.mic:
+        sys.exit(
+            "Pi #1 is configured as the remote translation client.\n"
+            "Start it with --mic. File translation is not handled "
+            "by this Pi #1 version."
+        )
 
-    from faster_whisper import WhisperModel
-    print(f"Loading Whisper '{args.whisper_model}' model (first run downloads it)...")
-    t0 = time.time()
-    model = WhisperModel(args.whisper_model, device="cpu", compute_type="int8")
-    print(f"  loaded in {time.time() - t0:.1f}s\n")
+    if args.no_translate:
+        sys.exit(
+            "--no-translate is not supported in remote mode. "
+            "Pi #2 performs the translation."
+        )
 
-    if args.mic:
-        run_mic(args, model, translator)
-    else:
-        run_files(args, model, translator)
+    print("Pi #1: microphone and audio capture")
+    print("Pi #2: Whisper transcription and DeepL translation")
+    print("Starting remote translation client...\n")
+
+    run_mic(args)
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print()
+        print("\nStopped.")
+
